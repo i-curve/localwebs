@@ -210,6 +210,104 @@ func TestMeshIndirectRoutingAndTopologyChanges(t *testing.T) {
 	checkDownload(t, serverC, a, c, aid, cid, 1, false)
 }
 
+func TestClusterConnectionFailureAndRecovery(t *testing.T) {
+	const key = "a-private-shared-key-for-tests"
+	_, target, targetURL := testNode(t, filepath.Join(t.TempDir(), "config.json"), map[string]string{
+		"LOCALWEBS_CLUSTER_ENABLED": "true", "LOCALWEBS_CLUSTER_KEY": key,
+	})
+	store, node, nodeURL := testNode(t, filepath.Join(t.TempDir(), "config.json"), map[string]string{
+		"LOCALWEBS_CLUSTER_ENABLED": "true", "LOCALWEBS_CLUSTER_KEY": "another-different-key-for-tests",
+		"LOCALWEBS_CLUSTER_PEER_URLS": targetURL, "LOCALWEBS_PASSWORD": "initial-private-password",
+	})
+	await := func(match func([]peerFailure) bool) {
+		t.Helper()
+		until := time.Now().Add(5 * time.Second)
+		for time.Now().Before(until) {
+			if match(node.failures(clusterConfig(store.get()))) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("unexpected peer failures: %+v", node.failures(clusterConfig(store.get())))
+	}
+	await(func(f []peerFailure) bool {
+		return len(f) == 1 && f[0].URL == targetURL && f[0].Reason == "unauthorized" && f[0].Status == 401
+	})
+
+	login, err := http.Post(nodeURL+"/api/admin/login", "application/json",
+		strings.NewReader(`{"username":"admin","password":"initial-private-password"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Body.Close()
+	if login.StatusCode != http.StatusNoContent || len(login.Cookies()) != 1 {
+		t.Fatalf("login returned %s", login.Status)
+	}
+	req, err := http.NewRequest(http.MethodGet, nodeURL+"/api/admin/settings", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(login.Cookies()[0])
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var settings struct {
+		Failures []peerFailure `json:"clusterPeerFailures"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&settings); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || len(settings.Failures) != 1 ||
+		settings.Failures[0].Reason != "unauthorized" {
+		t.Fatalf("unexpected admin diagnostics: %+v", settings.Failures)
+	}
+
+	matching := key
+	if _, err := store.update(store.get(), configPatch{ClusterKey: &matching}); err != nil {
+		t.Fatal(err)
+	}
+	awaitRoute(t, node, target, 1)
+	await(func(f []peerFailure) bool { return len(f) == 0 })
+}
+
+func TestClusterConnectionFailureTypes(t *testing.T) {
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer unavailable.Close()
+	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := http.Header{"X-Localwebs-Node": {newID()}}
+		conn, err := upgrader.Upgrade(w, r, headers)
+		if err == nil {
+			conn.Close()
+		}
+	}))
+	defer impostor.Close()
+	offline := httptest.NewServer(http.NotFoundHandler())
+	offlineURL := offline.URL
+	offline.Close()
+
+	store, node, _ := testNode(t, filepath.Join(t.TempDir(), "config.json"), map[string]string{
+		"LOCALWEBS_CLUSTER_ENABLED": "true", "LOCALWEBS_CLUSTER_KEY": "a-private-shared-key-for-tests",
+		"LOCALWEBS_CLUSTER_PEER_URLS": strings.Join([]string{unavailable.URL, impostor.URL, offlineURL}, ","),
+	})
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
+		failures := node.failures(clusterConfig(store.get()))
+		if len(failures) == 3 {
+			if failures[0].Reason != "http" || failures[0].Status != http.StatusServiceUnavailable ||
+				failures[1].Reason != "identity" || failures[2].Reason != "network" {
+				t.Fatalf("unexpected failures: %+v", failures)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("missing failures: %+v", node.failures(clusterConfig(store.get())))
+}
+
 func awaitRoute(t *testing.T, node, peer *cluster, count int) {
 	t.Helper()
 	until := time.Now().Add(5 * time.Second)

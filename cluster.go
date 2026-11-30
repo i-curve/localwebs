@@ -30,8 +30,17 @@ func (c clusterSettings) equal(other clusterSettings) bool {
 }
 
 type cluster struct {
-	h     *hub
-	store *configStore
+	h              *hub
+	store          *configStore
+	dialConfig     clusterSettings
+	dialGeneration uint64
+	dialFailures   map[string]peerFailure
+}
+
+type peerFailure struct {
+	URL    string `json:"url"`
+	Reason string `json:"reason"`
+	Status int    `json:"status,omitempty"`
 }
 
 func equalSecret(a, b string) bool {
@@ -120,6 +129,33 @@ func (c *cluster) connected() int {
 	return len(c.h.links)
 }
 
+func (c *cluster) failures(cfg clusterSettings) []peerFailure {
+	c.h.mu.Lock()
+	defer c.h.mu.Unlock()
+	failures := make([]peerFailure, 0)
+	if cfg.enabled && c.dialConfig.equal(cfg) {
+		for _, peer := range cfg.peers {
+			if failure, ok := c.dialFailures[peer]; ok {
+				failures = append(failures, failure)
+			}
+		}
+	}
+	return failures
+}
+
+func (c *cluster) setDialFailure(generation uint64, peer, reason string, status int) {
+	c.h.mu.Lock()
+	defer c.h.mu.Unlock()
+	if generation != c.dialGeneration {
+		return
+	}
+	if reason == "" {
+		delete(c.dialFailures, peer)
+	} else {
+		c.dialFailures[peer] = peerFailure{URL: peer, Reason: reason, Status: status}
+	}
+}
+
 func (c *cluster) supervise(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -150,15 +186,21 @@ func (c *cluster) supervise(ctx context.Context) {
 
 func (c *cluster) startDialers(ctx context.Context, cfg clusterSettings) context.CancelFunc {
 	workers, cancel := context.WithCancel(ctx)
+	c.h.mu.Lock()
+	c.dialGeneration++
+	generation := c.dialGeneration
+	c.dialConfig = cfg
+	c.dialFailures = make(map[string]peerFailure)
+	c.h.mu.Unlock()
 	if cfg.enabled {
 		for _, peer := range cfg.peers {
-			go c.dialLoop(workers, cfg, peer)
+			go c.dialLoop(workers, cfg, peer, generation)
 		}
 	}
 	return cancel
 }
 
-func (c *cluster) dialLoop(ctx context.Context, cfg clusterSettings, peer string) {
+func (c *cluster) dialLoop(ctx context.Context, cfg clusterSettings, peer string, generation uint64) {
 	u, err := url.Parse(peer)
 	if err != nil {
 		return // Only normalized URLs reach the dialer.
@@ -188,12 +230,28 @@ func (c *cluster) dialLoop(ctx context.Context, cfg clusterSettings, peer string
 				if ctx.Err() == nil && idPattern.MatchString(node) && node != c.h.id &&
 					equalSecret(resp.Header.Get("X-Localwebs-Proof"), clusterProof(cfg.key, nonce, node, c.h.id)) {
 					remote = node
+					c.setDialFailure(generation, peer, "", 0)
 					c.run(conn, cfg, node, nonce)
 				} else {
 					_ = conn.Close()
+					if ctx.Err() == nil {
+						c.setDialFailure(generation, peer, "identity", 0)
+					}
 				}
-			} else if resp != nil {
-				_ = resp.Body.Close()
+			} else {
+				status := 0
+				reason := "network"
+				if resp != nil {
+					status = resp.StatusCode
+					reason = "http"
+					if status == http.StatusUnauthorized {
+						reason = "unauthorized"
+					}
+					_ = resp.Body.Close()
+				}
+				if ctx.Err() == nil {
+					c.setDialFailure(generation, peer, reason, status)
+				}
 			}
 		}
 		select {

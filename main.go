@@ -182,6 +182,7 @@ func (a *admin) settings(c *gin.Context) {
 		"username": cfg.Username, "roomTtlMinutes": cfg.RoomTTLMinutes, "clusterEnabled": cfg.ClusterEnabled,
 		"clusterPeerUrls": cfg.ClusterPeerURLs, "hasClusterKey": cfg.ClusterKey != "",
 		"clusterConnectedPeers": peers,
+		"clusterPeerFailures":   a.cluster.failures(clusterConfig(cfg)),
 	})
 }
 

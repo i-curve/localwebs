@@ -10,6 +10,7 @@ type Settings = {
   clusterPeerUrls: string[];
   hasClusterKey: boolean;
   clusterConnectedPeers: number;
+  clusterPeerFailures: { url: string; reason: string; status?: number }[];
 };
 
 class APIError extends Error {
@@ -32,6 +33,7 @@ const clusterKey = ref('');
 const hasClusterKey = ref(false);
 const connected = ref(0);
 const enabled = ref(false);
+const peerFailures = ref<Settings['clusterPeerFailures']>([]);
 let polling: number | undefined;
 
 async function api(path: string, method = 'GET', body?: object): Promise<Response> {
@@ -59,6 +61,7 @@ function useSettings(s: Settings) {
   clusterPeerUrls.value = s.clusterPeerUrls.join('\n');
   hasClusterKey.value = s.hasClusterKey;
   connected.value = s.clusterConnectedPeers;
+  peerFailures.value = s.clusterPeerFailures;
 }
 
 function showError(e: unknown) {
@@ -120,6 +123,7 @@ onMounted(async () => {
       if (!authenticated.value || busy.value) return;
       enabled.value = s.clusterEnabled;
       connected.value = s.clusterConnectedPeers;
+      peerFailures.value = s.clusterPeerFailures;
     } catch (e) {
       if (authenticated.value && !busy.value) showError(e);
     }
@@ -178,6 +182,15 @@ onUnmounted(() => window.clearInterval(polling));
       <label class="field">{{ tr('Peer URLs (one per line)') }}
         <textarea v-model="clusterPeerUrls" rows="3" placeholder="https://peer.example.com" spellcheck="false" />
       </label>
+      <ul v-if="enabled && peerFailures.length" class="grid gap-2" aria-live="polite">
+        <li v-for="failure in peerFailures" :key="failure.url" class="error">
+          <strong class="break-all">{{ failure.url }}</strong>:
+          {{ tr(failure.reason === 'unauthorized' ? 'Peer rejected authentication. Check that the peer has clustering enabled, uses the same key, and is not this node.' :
+            failure.reason === 'http' ? 'WebSocket connection was rejected (HTTP {status}). Check the peer and reverse proxy.' :
+            failure.reason === 'identity' ? 'Peer identity verification failed. Check the address, shared key, and proxy.' :
+            'Connection failed. Check network access, DNS, and TLS.', { status: failure.status ?? 0 }) }}
+        </li>
+      </ul>
       <label class="field">{{ tr('Shared key') }}
         <input v-model="clusterKey" type="password" minlength="24" maxlength="256" autocomplete="off"
           :placeholder="tr(hasClusterKey ? 'Leave blank to keep current key' : 'At least 24 characters')">
