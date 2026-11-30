@@ -7,6 +7,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY index.html vite.config.js tsconfig.json ./
 COPY src ./src
+ARG VITE_LOCALWEBS_VERSION
 RUN npm run build
 
 FROM --platform=$BUILDPLATFORM $GO_IMAGE AS backend

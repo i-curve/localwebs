@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VITE_LOCALWEBS_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -54,6 +57,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VITE_LOCALWEBS_VERSION=${{ env.VITE_LOCALWEBS_VERSION }}
 
   release:
     needs: verify
